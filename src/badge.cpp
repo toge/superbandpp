@@ -14,6 +14,7 @@
 #include <thread>
 #include <utility>
 
+#include "discovery.hpp"
 #include "protocol.hpp"
 
 namespace superband {
@@ -22,20 +23,19 @@ namespace {
 using namespace std::chrono_literals;
 using detail::Assembler;
 using detail::Packet;
+using detail::RawDevice;
 using Properties = std::map<std::string, sdbus::Variant>;
 using Interfaces = std::map<std::string, Properties>;
 using ManagedObjects = std::map<sdbus::ObjectPath, Interfaces>;
 
-constexpr std::string_view kBluezDest = "org.bluez";
-constexpr std::string_view kAdapterPath = "/org/bluez/hci0";
-constexpr std::string_view kUartServiceUuid = "7e400001-b5a3-f393-e0a9-e50e24dcca9d";
-constexpr std::string_view kUartWriteUuid = "7e400002-b5a3-f393-e0a9-e50e24dcca9d";
-constexpr std::string_view kUartNotifyUuid = "7e400003-b5a3-f393-e0a9-e50e24dcca9d";
+auto constexpr kBluezDest = std::string_view{"org.bluez"};
+auto constexpr kAdapterPath = std::string_view{"/org/bluez/hci0"};
+auto constexpr kUartServiceUuid = std::string_view{"7e400001-b5a3-f393-e0a9-e50e24dcca9d"};
+auto constexpr kUartWriteUuid = std::string_view{"7e400002-b5a3-f393-e0a9-e50e24dcca9d"};
+auto constexpr kUartNotifyUuid = std::string_view{"7e400003-b5a3-f393-e0a9-e50e24dcca9d"};
 
-auto to_lower(std::string text) -> std::string {
-  std::transform(text.begin(), text.end(), text.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return text;
+auto to_lower(std::string_view text) -> std::string {
+  return detail::normalize_address(text);
 }
 
 template <typename T>
@@ -57,15 +57,6 @@ auto strip_nul(std::string text) -> std::string {
   }
   return text;
 }
-
-struct RawDevice {
-  std::string path;
-  std::string address;
-  std::string name;
-  std::int16_t rssi = 0;
-  std::vector<std::uint8_t> manufacturer_data;
-  bool has_manufacturer_data = false;
-};
 
 auto is_badge(const RawDevice& dev) -> bool {
   // Company 0xAA01, payload[10]=type(3=badge), payload[11]=0xDD marker
@@ -181,31 +172,30 @@ struct Badge::Impl {
     }
   }
 
-  // 処理概要: LE スキャンしてバッジ一覧を集める。wantAddress があれば早期終了する。
-  auto scan_impl(std::chrono::seconds timeout, const std::string& want_address)
+  struct DiscoveryOps {
+    Impl& self;
+    void start_discovery() {
+      self.call_best_effort(*self.adapter_, "org.bluez.Adapter1", "StartDiscovery");
+    }
+    void stop_discovery() {
+      self.call_best_effort(*self.adapter_, "org.bluez.Adapter1", "StopDiscovery");
+    }
+    auto list_devices() -> std::expected<std::vector<RawDevice>, std::string> {
+      return self.devices();
+    }
+    auto now() const -> std::chrono::steady_clock::time_point {
+      return std::chrono::steady_clock::now();
+    }
+    void sleep(std::chrono::steady_clock::duration d) const {
+      std::this_thread::sleep_for(d);
+    }
+  };
+
+  // 処理概要: LE スキャンしてデバイス一覧を集める。want_address 指定時は一致した1件のみ返す。
+  auto scan_impl(std::chrono::seconds timeout,
+                 std::optional<std::string_view> want_address = std::nullopt)
       -> std::expected<std::vector<RawDevice>, std::string> {
-    call_best_effort(*adapter_, "org.bluez.Adapter1", "StartDiscovery");
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    std::map<std::string, RawDevice> by_address;
-    while (std::chrono::steady_clock::now() < deadline) {
-      if (auto devs = devices(); devs) {
-        for (auto& dev : *devs) {
-          by_address[dev.address] = dev;
-          if (!want_address.empty() && dev.address == want_address) {
-            call_best_effort(*adapter_, "org.bluez.Adapter1", "StopDiscovery");
-            return std::vector<RawDevice>{dev};
-          }
-        }
-      }
-      std::this_thread::sleep_for(400ms);
-    }
-    call_best_effort(*adapter_, "org.bluez.Adapter1", "StopDiscovery");
-    std::vector<RawDevice> out;
-    for (auto& [addr, dev] : by_address) {
-      (void)addr;
-      out.push_back(std::move(dev));
-    }
-    return out;
+    return detail::scan_devices(timeout, want_address, DiscoveryOps{*this});
   }
 
   void set_device_trusted(const std::string& path) {
@@ -221,31 +211,25 @@ struct Badge::Impl {
 
   // 処理概要: デバイスへ接続し、UART キャラクタリスティックを解決して通知を開始する
   auto connect_impl(std::string_view address) -> std::expected<void, std::string> {
-    auto addr = to_lower(std::string{address});
-    std::string path;
-    if (auto devs = devices(); devs) {
-      for (const auto& dev : *devs) {
-        if (to_lower(dev.address) == addr) {
-          path = dev.path;
+    struct ConnectOps : DiscoveryOps {
+      void set_trusted(std::string const& path) {
+        self.set_device_trusted(path);
+      }
+      auto connect(std::string const& path) -> std::expected<void, std::string> {
+        self.device_path_ = path;
+        self.device_ = self.proxy_for(path);
+        try {
+          self.device_->callMethod("Connect").onInterface("org.bluez.Device1");
+          return {};
+        } catch (sdbus::Error const& e) {
+          return std::unexpected{std::string{"connect failed: "} + e.getMessage()};
         }
       }
-    }
-    if (path.empty()) {
-      // キャッシュに無い場合はスキャンしてオブジェクトを作らせる
-      if (auto found = scan_impl(12s, std::string{address}); found && !found->empty()) {
-        path = (*found)[0].path;
-      }
-    }
-    if (path.empty()) {
-      return std::unexpected{std::string{"device not found: "} + std::string{address}};
-    }
-    device_path_ = path;
-    set_device_trusted(path);
-    device_ = proxy_for(path);
-    try {
-      device_->callMethod("Connect").onInterface("org.bluez.Device1");
-    } catch (const sdbus::Error& e) {
-      return std::unexpected{std::string{"connect failed: "} + e.getMessage()};
+    };
+
+    auto connected = detail::connect_target_device(address, 12s, ConnectOps{{*this}});
+    if (!connected) {
+      return std::unexpected{connected.error()};
     }
 
     // サービス解決を待つ (GattCharacteristic1 のペアが現れるまで)
@@ -593,7 +577,7 @@ auto Badge::operator=(Badge&&) noexcept -> Badge& = default;
 auto Badge::scan(std::chrono::seconds timeout)
     -> std::expected<std::vector<ScanResult>, std::string> {
   Badge badge;
-  auto devs = badge.impl_->scan_impl(timeout, "");
+  auto devs = badge.impl_->scan_impl(timeout, std::nullopt);
   if (!devs) {
     return std::unexpected{devs.error()};
   }
