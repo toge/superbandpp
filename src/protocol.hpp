@@ -23,6 +23,9 @@ inline constexpr std::uint8_t kLegacyModule = 0x1A;
 inline constexpr std::uint32_t kPictureDialId = 5538;
 inline constexpr std::size_t kChunkSize = 120;
 inline constexpr std::size_t kFragmentSize = 20;
+inline auto constexpr kMinFrameHeaderSize = std::size_t{3};
+inline auto constexpr kMinFitproFrameSize = std::size_t{8};
+inline auto constexpr kMinDcShortFrameSize = std::size_t{5};
 
 // FitPro フレーム: CD | u16BE(total-3) | module | 01 | cmd | u16BE(payloadLen) | payload
 inline auto fitpro_frame(std::uint8_t module, std::uint8_t cmd,
@@ -116,26 +119,40 @@ class Assembler {
   auto push(std::span<const std::uint8_t> data) -> std::vector<Packet> {
     buffer_.insert(buffer_.end(), data.begin(), data.end());
     std::vector<Packet> out;
-    while (buffer_.size() >= 3) {
+    while (buffer_.size() >= kMinFrameHeaderSize) {
       if (buffer_[0] != 0xCD && buffer_[0] != 0xDC) {
         buffer_.erase(buffer_.begin());
         continue;
       }
-      const auto total = static_cast<std::size_t>(buffer_[1]) * 256 + buffer_[2] + 3;
+      auto const is_dc_short = buffer_[0] == 0xDC;
+      auto const len_field =
+          (static_cast<std::size_t>(buffer_[1]) << 8) | static_cast<std::size_t>(buffer_[2]);
+      auto const total = len_field + kMinFrameHeaderSize;
+      auto const min_total = is_dc_short ? kMinDcShortFrameSize : kMinFitproFrameSize;
+      if (total < kMinFrameHeaderSize || total < min_total) {
+        buffer_.erase(buffer_.begin());
+        continue;
+      }
       if (buffer_.size() < total) {
         break;
       }
       Packet pkt;
-      pkt.is_dc_short = buffer_[0] == 0xDC;
+      pkt.is_dc_short = is_dc_short;
       pkt.module = buffer_[3];
-      pkt.cmd = buffer_[5];
-      if (!pkt.is_dc_short) {
-        const auto plen = static_cast<std::size_t>(buffer_[6]) * 256 + buffer_[7];
-        const auto avail = total > 8 ? total - 8 : 0;
-        const auto take = plen < avail ? plen : avail;
-        pkt.payload.assign(buffer_.begin() + 8, buffer_.begin() + 8 + take);
+      if (!is_dc_short) {
+        pkt.cmd = buffer_[5];
+        auto const plen =
+            (static_cast<std::size_t>(buffer_[6]) << 8) | static_cast<std::size_t>(buffer_[7]);
+        auto const avail = total - kMinFitproFrameSize;
+        auto const take = plen < avail ? plen : avail;
+        pkt.payload.assign(buffer_.begin() + static_cast<std::ptrdiff_t>(kMinFitproFrameSize),
+                           buffer_.begin() + static_cast<std::ptrdiff_t>(kMinFitproFrameSize + take));
       } else {
-        pkt.payload.assign(buffer_.begin() + 5, buffer_.begin() + total);
+        if (total > kMinDcShortFrameSize) {
+          pkt.cmd = buffer_[5];
+        }
+        pkt.payload.assign(buffer_.begin() + static_cast<std::ptrdiff_t>(kMinDcShortFrameSize),
+                           buffer_.begin() + static_cast<std::ptrdiff_t>(total));
       }
       out.push_back(std::move(pkt));
       buffer_.erase(buffer_.begin(), buffer_.begin() + static_cast<std::ptrdiff_t>(total));
