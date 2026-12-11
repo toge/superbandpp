@@ -10,11 +10,11 @@
 #include <map>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <thread>
 #include <utility>
 
 #include "discovery.hpp"
+#include "gatt.hpp"
 #include "protocol.hpp"
 
 namespace superband {
@@ -30,13 +30,6 @@ using ManagedObjects = std::map<sdbus::ObjectPath, Interfaces>;
 
 auto constexpr kBluezDest = std::string_view{"org.bluez"};
 auto constexpr kAdapterPath = std::string_view{"/org/bluez/hci0"};
-auto constexpr kUartServiceUuid = std::string_view{"7e400001-b5a3-f393-e0a9-e50e24dcca9d"};
-auto constexpr kUartWriteUuid = std::string_view{"7e400002-b5a3-f393-e0a9-e50e24dcca9d"};
-auto constexpr kUartNotifyUuid = std::string_view{"7e400003-b5a3-f393-e0a9-e50e24dcca9d"};
-
-auto to_lower(std::string_view text) -> std::string {
-  return detail::normalize_address(text);
-}
 
 template <typename T>
 auto prop_or(const Properties& props, const std::string& key, T fallback) -> T {
@@ -48,6 +41,20 @@ auto prop_or(const Properties& props, const std::string& key, T fallback) -> T {
     return it->second.get<T>();
   } catch (...) {
     return fallback;
+  }
+}
+
+auto prop_opt_object_path(Properties const& props, std::string const& key)
+    -> std::optional<std::string> {
+  auto const it = props.find(key);
+  if (it == props.end()) {
+    return std::nullopt;
+  }
+  try {
+    return std::string{it->second.get<sdbus::ObjectPath>()};
+  } catch (...) {
+    // キーが存在するのに型不正な場合は省略扱いにせず不一致として拒否させる
+    return std::string{};
   }
 }
 
@@ -89,14 +96,13 @@ struct Badge::Impl {
   std::unique_ptr<sdbus::IProxy> write_proxy_;
   std::unique_ptr<sdbus::IProxy> notify_proxy_;
   std::string device_path_;
-  std::map<std::string, std::string> char_by_uuid_;  // lowercase uuid -> object path
+  detail::ResolvedGatt gatt_;
 
   Assembler assembler_;
   std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<Packet> queue_;
   bool notify_started_ = false;
-  std::string notify_path_;
   std::vector<std::uint8_t> last_notify_value_;
   bool has_last_notify_value_ = false;
   std::uint64_t write_generation_ = 0;
@@ -209,8 +215,37 @@ struct Badge::Impl {
     }
   }
 
+  // 処理概要: BlueZ の管理オブジェクトから GattService1 / GattCharacteristic1 一覧を取り出す
+  auto gatt_snapshot() -> std::expected<detail::GattSnapshot, std::string> {
+    auto objects = managed_objects();
+    if (!objects) {
+      return std::unexpected{objects.error()};
+    }
+    auto snapshot = detail::GattSnapshot{};
+    for (auto const& [opath, ifaces] : *objects) {
+      auto const opath_str = std::string{opath};
+      if (auto const sit = ifaces.find("org.bluez.GattService1"); sit != ifaces.end()) {
+        snapshot.services.push_back(detail::RawGattService{
+            opath_str,
+            prop_or<std::string>(sit->second, "UUID", ""),
+            prop_opt_object_path(sit->second, "Device"),
+        });
+      }
+      if (auto const cit = ifaces.find("org.bluez.GattCharacteristic1"); cit != ifaces.end()) {
+        snapshot.characteristics.push_back(detail::RawGattCharacteristic{
+            opath_str,
+            prop_or<std::string>(cit->second, "UUID", ""),
+            std::string{prop_or<sdbus::ObjectPath>(cit->second, "Service", sdbus::ObjectPath{})},
+        });
+      }
+    }
+    return snapshot;
+  }
+
   // 処理概要: デバイスへ接続し、UART キャラクタリスティックを解決して通知を開始する
   auto connect_impl(std::string_view address) -> std::expected<void, std::string> {
+    disconnect_device();
+
     struct ConnectOps : DiscoveryOps {
       void set_trusted(std::string const& path) {
         self.set_device_trusted(path);
@@ -229,68 +264,54 @@ struct Badge::Impl {
 
     auto connected = detail::connect_target_device(address, 12s, ConnectOps{{*this}});
     if (!connected) {
+      disconnect_device();
       return std::unexpected{connected.error()};
     }
 
-    // サービス解決を待つ (GattCharacteristic1 のペアが現れるまで)
-    const auto deadline = std::chrono::steady_clock::now() + 20s;
-    std::string write_path;
-    std::string notify_path;
-    while (std::chrono::steady_clock::now() < deadline) {
-      auto objects = managed_objects();
-      if (!objects) {
-        return std::unexpected{objects.error()};
+    struct GattOps {
+      Impl& self;
+      auto read_gatt_snapshot() -> std::expected<detail::GattSnapshot, std::string> {
+        return self.gatt_snapshot();
       }
-      std::set<std::string> uart_services;
-      char_by_uuid_.clear();
-      for (const auto& [opath, ifaces] : *objects) {
-        const std::string opath_str{opath};
-        if (const auto sit = ifaces.find("org.bluez.GattService1"); sit != ifaces.end()) {
-          if (to_lower(prop_or<std::string>(sit->second, "UUID", "")) == kUartServiceUuid) {
-            uart_services.insert(opath_str);
-          }
-        }
+      auto now() const -> std::chrono::steady_clock::time_point {
+        return std::chrono::steady_clock::now();
       }
-      for (const auto& [opath, ifaces] : *objects) {
-        const auto cit = ifaces.find("org.bluez.GattCharacteristic1");
-        if (cit == ifaces.end()) {
-          continue;
-        }
-        const auto uuid = to_lower(prop_or<std::string>(cit->second, "UUID", ""));
-        const auto service = prop_or<sdbus::ObjectPath>(cit->second, "Service", sdbus::ObjectPath{"/"});
-        char_by_uuid_[uuid] = std::string{opath};
-        if (uart_services.contains(std::string{service})) {
-          if (uuid == kUartWriteUuid) {
-            write_path = std::string{opath};
-          } else if (uuid == kUartNotifyUuid) {
-            notify_path = std::string{opath};
-          }
-        }
+      void sleep(std::chrono::steady_clock::duration d) const {
+        std::this_thread::sleep_for(d);
       }
-      if (!write_path.empty() && !notify_path.empty()) {
-        break;
-      }
-      std::this_thread::sleep_for(300ms);
-    }
-    if (write_path.empty() || notify_path.empty()) {
-      return std::unexpected{std::string{"UART characteristics not found"}};
+    };
+
+    // サービス解決を待つ (接続した device_path_ 配下の UART ペアが現れるまで)
+    auto resolved = detail::wait_device_gatt(device_path_, 20s, GattOps{*this});
+    if (!resolved) {
+      disconnect_device();
+      return std::unexpected{resolved.error()};
     }
 
-    write_proxy_ = proxy_for(write_path);
-    notify_proxy_ = proxy_for(notify_path);
-    notify_path_ = notify_path;
+    gatt_ = std::move(*resolved);
+    write_proxy_ = proxy_for(gatt_.write_path);
+    notify_proxy_ = proxy_for(gatt_.notify_path);
 
     // Notify は PropertiesChanged シグナルではなく、GattCharacteristic1.Value の
     // ポーリングで回収する (wait_packet 内 poll_notify_value 参照)。
 
-    try {
-      notify_proxy_->callMethod("StartNotify").onInterface("org.bluez.GattCharacteristic1");
-      notify_started_ = true;
-    } catch (const sdbus::Error& e) {
-      return std::unexpected{std::string{"StartNotify failed: "} + e.getMessage()};
+    auto started = detail::start_uart_notify(
+        gatt_, [&](std::string_view) -> std::expected<void, std::string> {
+          try {
+            notify_proxy_->callMethod("StartNotify").onInterface("org.bluez.GattCharacteristic1");
+            return {};
+          } catch (sdbus::Error const& e) {
+            return std::unexpected{std::string{"StartNotify failed: "} + e.getMessage()};
+          }
+        });
+    if (!started) {
+      disconnect_device();
+      return std::unexpected{started.error()};
     }
+    notify_started_ = true;
 
     if (auto wr = write_frame(detail::kPairFrame); !wr) {
+      disconnect_device();
       return std::unexpected{wr.error()};
     }
     std::this_thread::sleep_for(350ms);
@@ -315,6 +336,7 @@ struct Badge::Impl {
     write_proxy_.reset();
     device_.reset();
     device_path_.clear();
+    gatt_ = {};
   }
 
   // 処理概要: フレームを 20B 断片 (write-without-response, 6ms間隔) で送る
@@ -322,43 +344,48 @@ struct Badge::Impl {
     if (!write_proxy_) {
       return std::unexpected{std::string{"not connected"}};
     }
-    const std::map<std::string, sdbus::Variant> options{
-        {"type", sdbus::Variant{std::string{"command"}}}};
-    try {
-      for (std::size_t off = 0; off < frame.size(); off += detail::kFragmentSize) {
-        const auto len = std::min(detail::kFragmentSize, frame.size() - off);
-        const std::vector<std::uint8_t> piece{frame.begin() + static_cast<std::ptrdiff_t>(off),
-                                              frame.begin() + static_cast<std::ptrdiff_t>(off + len)};
-        write_proxy_->callMethod("WriteValue")
-            .onInterface("org.bluez.GattCharacteristic1")
-            .withArguments(piece, options);
-        std::this_thread::sleep_for(6ms);
-      }
-    } catch (const sdbus::Error& e) {
-      return std::unexpected{std::string{"write failed: "} + e.getMessage()};
-    }
-    ++write_generation_;
-    return {};
+    return detail::write_uart_characteristic(
+        gatt_, frame,
+        [&](std::string_view, std::span<std::uint8_t const> bytes)
+            -> std::expected<void, std::string> {
+          auto const options = std::map<std::string, sdbus::Variant>{
+              {"type", sdbus::Variant{std::string{"command"}}}};
+          try {
+            for (std::size_t off = 0; off < bytes.size(); off += detail::kFragmentSize) {
+              auto const len = std::min(detail::kFragmentSize, bytes.size() - off);
+              auto const piece = std::vector<std::uint8_t>{
+                  bytes.begin() + static_cast<std::ptrdiff_t>(off),
+                  bytes.begin() + static_cast<std::ptrdiff_t>(off + len)};
+              write_proxy_->callMethod("WriteValue")
+                  .onInterface("org.bluez.GattCharacteristic1")
+                  .withArguments(piece, options);
+              std::this_thread::sleep_for(6ms);
+            }
+          } catch (sdbus::Error const& e) {
+            return std::unexpected{std::string{"write failed: "} + e.getMessage()};
+          }
+          ++write_generation_;
+          return {};
+        });
   }
 
   auto read_characteristic(std::string_view uuid16)
       -> std::expected<std::vector<std::uint8_t>, std::string> {
-    const auto uuid = std::string{"0000"} + std::string{uuid16} + "-0000-1000-8000-00805f9b34fb";
-    const auto it = char_by_uuid_.find(to_lower(uuid));
-    if (it == char_by_uuid_.end()) {
-      return std::unexpected{std::string{"characteristic not found: "} + std::string{uuid16}};
-    }
-    try {
-      auto proxy = proxy_for(it->second);
-      std::vector<std::uint8_t> value;
-      proxy->callMethod("ReadValue")
-          .onInterface("org.bluez.GattCharacteristic1")
-          .withArguments(std::map<std::string, sdbus::Variant>{})
-          .storeResultsTo(value);
-      return value;
-    } catch (const sdbus::Error& e) {
-      return std::unexpected{std::string{"read failed: "} + e.getMessage()};
-    }
+    return detail::read_characteristic_value(
+        gatt_, uuid16,
+        [&](std::string_view path) -> std::expected<std::vector<std::uint8_t>, std::string> {
+          try {
+            auto proxy = proxy_for(std::string{path});
+            auto value = std::vector<std::uint8_t>{};
+            proxy->callMethod("ReadValue")
+                .onInterface("org.bluez.GattCharacteristic1")
+                .withArguments(std::map<std::string, sdbus::Variant>{})
+                .storeResultsTo(value);
+            return value;
+          } catch (sdbus::Error const& e) {
+            return std::unexpected{std::string{"read failed: "} + e.getMessage()};
+          }
+        });
   }
 
   auto read_string(std::string_view uuid16) -> std::string {
@@ -371,28 +398,34 @@ struct Badge::Impl {
   // 処理概要: Notify キャラクタリスティックの Value 変化をポーリングで拾い、キューへ入れる。
   // baseline_only のときは現在値を基準値として覚えるだけにする。
   void poll_notify_value(bool baseline_only) {
-    auto objects = managed_objects();
-    if (!objects) {
+    auto const bytes_opt = detail::read_uart_notify_value(
+        gatt_, [&](std::string_view path) -> std::optional<std::vector<std::uint8_t>> {
+          auto objects = managed_objects();
+          if (!objects) {
+            return std::nullopt;
+          }
+          auto const oit = objects->find(sdbus::ObjectPath{std::string{path}});
+          if (oit == objects->end()) {
+            return std::nullopt;
+          }
+          auto const iit = oit->second.find("org.bluez.GattCharacteristic1");
+          if (iit == oit->second.end()) {
+            return std::nullopt;
+          }
+          auto const vit = iit->second.find("Value");
+          if (vit == iit->second.end()) {
+            return std::nullopt;
+          }
+          try {
+            return vit->second.get<std::vector<std::uint8_t>>();
+          } catch (...) {
+            return std::nullopt;
+          }
+        });
+    if (!bytes_opt) {
       return;
     }
-    const auto oit = objects->find(sdbus::ObjectPath{notify_path_});
-    if (oit == objects->end()) {
-      return;
-    }
-    const auto iit = oit->second.find("org.bluez.GattCharacteristic1");
-    if (iit == oit->second.end()) {
-      return;
-    }
-    const auto vit = iit->second.find("Value");
-    if (vit == iit->second.end()) {
-      return;
-    }
-    std::vector<std::uint8_t> bytes;
-    try {
-      bytes = vit->second.get<std::vector<std::uint8_t>>();
-    } catch (...) {
-      return;
-    }
+    auto const& bytes = *bytes_opt;
     if (baseline_only || !has_last_notify_value_) {
       last_notify_value_ = bytes;
       has_last_notify_value_ = true;
