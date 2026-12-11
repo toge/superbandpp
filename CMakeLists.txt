@@ -1,0 +1,54 @@
+cmake_minimum_required(VERSION 3.25)
+project(superbandpp VERSION 0.1.0 DESCRIPTION "SuperBand BG02 electronic badge control library" LANGUAGES CXX)
+
+include(GNUInstallDirs)
+
+set(CMAKE_CXX_STANDARD 26)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+find_package(sdbus-c++ CONFIG REQUIRED)
+# jpegli port (toge/my-vcpkg-ports) は libjpeg-turbo 互換の libjpeg.so を提供する
+find_package(JPEG REQUIRED)
+
+add_library(superbandpp
+  src/badge.cpp
+  src/jpeg_encode.cpp
+)
+add_library(superband::superbandpp ALIAS superbandpp)
+target_include_directories(superbandpp PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_include_directories(superbandpp PRIVATE src)
+target_link_libraries(superbandpp
+  PUBLIC SDBusCpp::sdbus-c++
+  PRIVATE JPEG::JPEG
+)
+target_compile_options(superbandpp PRIVATE -Wall -Wextra)
+
+install(TARGETS superbandpp EXPORT superbandppTargets)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT superbandppTargets
+  FILE superbandppTargets.cmake
+  NAMESPACE superband::
+  DESTINATION lib/cmake/superbandpp
+)
+
+include(CMakePackageConfigHelpers)
+configure_package_config_file(
+  cmake/superbandppConfig.cmake.in
+  ${CMAKE_CURRENT_BINARY_DIR}/superbandppConfig.cmake
+  INSTALL_DESTINATION lib/cmake/superbandpp
+)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/superbandppConfig.cmake
+  DESTINATION lib/cmake/superbandpp
+)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(protocol_test tests/protocol_test.cpp)
+  target_include_directories(protocol_test PRIVATE src)
+  target_link_libraries(protocol_test PRIVATE superbandpp)
+  add_test(NAME protocol_test COMMAND protocol_test)
+endif()

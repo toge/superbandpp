@@ -1,0 +1,710 @@
+#include "superband/badge.hpp"
+#include "superband/jpeg.hpp"
+
+#include <sdbus-c++/sdbus-c++.h>
+
+#include <algorithm>
+#include <condition_variable>
+#include <ctime>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <thread>
+#include <utility>
+
+#include "protocol.hpp"
+
+namespace superband {
+namespace {
+
+using namespace std::chrono_literals;
+using detail::Assembler;
+using detail::Packet;
+using Properties = std::map<std::string, sdbus::Variant>;
+using Interfaces = std::map<std::string, Properties>;
+using ManagedObjects = std::map<sdbus::ObjectPath, Interfaces>;
+
+constexpr std::string_view kBluezDest = "org.bluez";
+constexpr std::string_view kAdapterPath = "/org/bluez/hci0";
+constexpr std::string_view kUartServiceUuid = "7e400001-b5a3-f393-e0a9-e50e24dcca9d";
+constexpr std::string_view kUartWriteUuid = "7e400002-b5a3-f393-e0a9-e50e24dcca9d";
+constexpr std::string_view kUartNotifyUuid = "7e400003-b5a3-f393-e0a9-e50e24dcca9d";
+
+auto to_lower(std::string text) -> std::string {
+  std::transform(text.begin(), text.end(), text.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return text;
+}
+
+template <typename T>
+auto prop_or(const Properties& props, const std::string& key, T fallback) -> T {
+  const auto it = props.find(key);
+  if (it == props.end()) {
+    return fallback;
+  }
+  try {
+    return it->second.get<T>();
+  } catch (...) {
+    return fallback;
+  }
+}
+
+auto strip_nul(std::string text) -> std::string {
+  while (!text.empty() && text.back() == '\0') {
+    text.pop_back();
+  }
+  return text;
+}
+
+struct RawDevice {
+  std::string path;
+  std::string address;
+  std::string name;
+  std::int16_t rssi = 0;
+  std::vector<std::uint8_t> manufacturer_data;
+  bool has_manufacturer_data = false;
+};
+
+auto is_badge(const RawDevice& dev) -> bool {
+  // Company 0xAA01, payload[10]=type(3=badge), payload[11]=0xDD marker
+  return dev.has_manufacturer_data && dev.manufacturer_data.size() >= 12 &&
+         dev.manufacturer_data[10] == 3 && dev.manufacturer_data[11] == 0xDD;
+}
+
+auto status_error_text(std::uint32_t code) -> std::string {
+  using namespace std::string_literals;
+  switch (code) {
+    case 1: return "verification failed"s;
+    case 2: return "upgrade success"s;
+    case 3: return "battery too low"s;
+    case 4: return "charging - unplug and retry"s;
+    case 5: return "insufficient storage"s;
+    case 6: return "theme count limit exceeded"s;
+    case 7: return "duplicate upgrade"s;
+    case 8: return "theme id not found"s;
+    case 9: return "upgrade too frequent - wait and retry"s;
+    default: return "unknown status"s;
+  }
+}
+
+}  // namespace
+
+struct Badge::Impl {
+  std::unique_ptr<sdbus::IConnection> conn_;
+  std::unique_ptr<sdbus::IProxy> adapter_;
+  std::unique_ptr<sdbus::IProxy> device_;
+  std::unique_ptr<sdbus::IProxy> write_proxy_;
+  std::unique_ptr<sdbus::IProxy> notify_proxy_;
+  std::string device_path_;
+  std::map<std::string, std::string> char_by_uuid_;  // lowercase uuid -> object path
+
+  Assembler assembler_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<Packet> queue_;
+  bool notify_started_ = false;
+  std::string notify_path_;
+  std::vector<std::uint8_t> last_notify_value_;
+  bool has_last_notify_value_ = false;
+  std::uint64_t write_generation_ = 0;
+  std::uint64_t delivered_generation_ = 0;
+
+  Impl() {
+    conn_ = sdbus::createSystemBusConnection();
+    conn_->enterEventLoopAsync();
+    adapter_ = proxy_for(std::string{kAdapterPath});
+  }
+
+  auto proxy_for(const std::string& path) -> std::unique_ptr<sdbus::IProxy> {
+    return sdbus::createProxy(*conn_, sdbus::ServiceName{std::string{kBluezDest}},
+                              sdbus::ObjectPath{path});
+  }
+
+  ~Impl() {
+    disconnect_device();
+    conn_->leaveEventLoop();
+  }
+
+  auto managed_objects() -> std::expected<ManagedObjects, std::string> {
+    try {
+      auto proxy = proxy_for("/");
+      ManagedObjects objects;
+      proxy->callMethod("GetManagedObjects")
+          .onInterface("org.freedesktop.DBus.ObjectManager")
+          .storeResultsTo(objects);
+      return objects;
+    } catch (const sdbus::Error& e) {
+      return std::unexpected{std::string{e.getName() + ": " + e.getMessage()}};
+    }
+  }
+
+  // 処理概要: BlueZ の管理オブジェクトから Device1 一覧を取り出す
+  auto devices() -> std::expected<std::vector<RawDevice>, std::string> {
+    auto objects = managed_objects();
+    if (!objects) {
+      return std::unexpected{objects.error()};
+    }
+    std::vector<RawDevice> out;
+    for (const auto& [path, ifaces] : *objects) {
+      const auto it = ifaces.find("org.bluez.Device1");
+      if (it == ifaces.end()) {
+        continue;
+      }
+      RawDevice dev;
+      dev.path = std::string{path};
+      dev.address = prop_or<std::string>(it->second, "Address", "");
+      dev.name = prop_or<std::string>(it->second, "Name", "");
+      dev.rssi = prop_or<std::int16_t>(it->second, "RSSI", 0);
+      const auto mit = it->second.find("ManufacturerData");
+      if (mit != it->second.end()) {
+        try {
+          const auto mfg = mit->second.get<std::map<std::uint16_t, sdbus::Variant>>();
+          if (const auto eit = mfg.find(0xAA01); eit != mfg.end()) {
+            dev.manufacturer_data = eit->second.get<std::vector<std::uint8_t>>();
+            dev.has_manufacturer_data = true;
+          }
+        } catch (...) {
+        }
+      }
+      out.push_back(std::move(dev));
+    }
+    return out;
+  }
+
+  void call_best_effort(sdbus::IProxy& proxy, const char* iface, const char* method) {
+    try {
+      // MethodInvoker は一時オブジェクトのデストラクタで実行される
+      proxy.callMethod(method).onInterface(iface);
+    } catch (...) {
+    }
+  }
+
+  // 処理概要: LE スキャンしてバッジ一覧を集める。wantAddress があれば早期終了する。
+  auto scan_impl(std::chrono::seconds timeout, const std::string& want_address)
+      -> std::expected<std::vector<RawDevice>, std::string> {
+    call_best_effort(*adapter_, "org.bluez.Adapter1", "StartDiscovery");
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::map<std::string, RawDevice> by_address;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (auto devs = devices(); devs) {
+        for (auto& dev : *devs) {
+          by_address[dev.address] = dev;
+          if (!want_address.empty() && dev.address == want_address) {
+            call_best_effort(*adapter_, "org.bluez.Adapter1", "StopDiscovery");
+            return std::vector<RawDevice>{dev};
+          }
+        }
+      }
+      std::this_thread::sleep_for(400ms);
+    }
+    call_best_effort(*adapter_, "org.bluez.Adapter1", "StopDiscovery");
+    std::vector<RawDevice> out;
+    for (auto& [addr, dev] : by_address) {
+      (void)addr;
+      out.push_back(std::move(dev));
+    }
+    return out;
+  }
+
+  void set_device_trusted(const std::string& path) {
+    try {
+      auto proxy = proxy_for(path);
+      proxy->callMethod("Set")
+          .onInterface("org.freedesktop.DBus.Properties")
+          .withArguments(std::string{"org.bluez.Device1"}, std::string{"Trusted"},
+                         sdbus::Variant{true});
+    } catch (...) {
+    }
+  }
+
+  // 処理概要: デバイスへ接続し、UART キャラクタリスティックを解決して通知を開始する
+  auto connect_impl(std::string_view address) -> std::expected<void, std::string> {
+    auto addr = to_lower(std::string{address});
+    std::string path;
+    if (auto devs = devices(); devs) {
+      for (const auto& dev : *devs) {
+        if (to_lower(dev.address) == addr) {
+          path = dev.path;
+        }
+      }
+    }
+    if (path.empty()) {
+      // キャッシュに無い場合はスキャンしてオブジェクトを作らせる
+      if (auto found = scan_impl(12s, std::string{address}); found && !found->empty()) {
+        path = (*found)[0].path;
+      }
+    }
+    if (path.empty()) {
+      return std::unexpected{std::string{"device not found: "} + std::string{address}};
+    }
+    device_path_ = path;
+    set_device_trusted(path);
+    device_ = proxy_for(path);
+    try {
+      device_->callMethod("Connect").onInterface("org.bluez.Device1");
+    } catch (const sdbus::Error& e) {
+      return std::unexpected{std::string{"connect failed: "} + e.getMessage()};
+    }
+
+    // サービス解決を待つ (GattCharacteristic1 のペアが現れるまで)
+    const auto deadline = std::chrono::steady_clock::now() + 20s;
+    std::string write_path;
+    std::string notify_path;
+    while (std::chrono::steady_clock::now() < deadline) {
+      auto objects = managed_objects();
+      if (!objects) {
+        return std::unexpected{objects.error()};
+      }
+      std::set<std::string> uart_services;
+      char_by_uuid_.clear();
+      for (const auto& [opath, ifaces] : *objects) {
+        const std::string opath_str{opath};
+        if (const auto sit = ifaces.find("org.bluez.GattService1"); sit != ifaces.end()) {
+          if (to_lower(prop_or<std::string>(sit->second, "UUID", "")) == kUartServiceUuid) {
+            uart_services.insert(opath_str);
+          }
+        }
+      }
+      for (const auto& [opath, ifaces] : *objects) {
+        const auto cit = ifaces.find("org.bluez.GattCharacteristic1");
+        if (cit == ifaces.end()) {
+          continue;
+        }
+        const auto uuid = to_lower(prop_or<std::string>(cit->second, "UUID", ""));
+        const auto service = prop_or<sdbus::ObjectPath>(cit->second, "Service", sdbus::ObjectPath{"/"});
+        char_by_uuid_[uuid] = std::string{opath};
+        if (uart_services.contains(std::string{service})) {
+          if (uuid == kUartWriteUuid) {
+            write_path = std::string{opath};
+          } else if (uuid == kUartNotifyUuid) {
+            notify_path = std::string{opath};
+          }
+        }
+      }
+      if (!write_path.empty() && !notify_path.empty()) {
+        break;
+      }
+      std::this_thread::sleep_for(300ms);
+    }
+    if (write_path.empty() || notify_path.empty()) {
+      return std::unexpected{std::string{"UART characteristics not found"}};
+    }
+
+    write_proxy_ = proxy_for(write_path);
+    notify_proxy_ = proxy_for(notify_path);
+    notify_path_ = notify_path;
+
+    // Notify は PropertiesChanged シグナルではなく、GattCharacteristic1.Value の
+    // ポーリングで回収する (wait_packet 内 poll_notify_value 参照)。
+
+    try {
+      notify_proxy_->callMethod("StartNotify").onInterface("org.bluez.GattCharacteristic1");
+      notify_started_ = true;
+    } catch (const sdbus::Error& e) {
+      return std::unexpected{std::string{"StartNotify failed: "} + e.getMessage()};
+    }
+
+    if (auto wr = write_frame(detail::kPairFrame); !wr) {
+      return std::unexpected{wr.error()};
+    }
+    std::this_thread::sleep_for(350ms);
+    {
+      const std::lock_guard lock{mutex_};
+      queue_.clear();
+    }
+    has_last_notify_value_ = false;
+    (void)poll_notify_value(true);
+    return {};
+  }
+
+  void disconnect_device() {
+    if (notify_proxy_ && notify_started_) {
+      call_best_effort(*notify_proxy_, "org.bluez.GattCharacteristic1", "StopNotify");
+      notify_started_ = false;
+    }
+    if (device_) {
+      call_best_effort(*device_, "org.bluez.Device1", "Disconnect");
+    }
+    notify_proxy_.reset();
+    write_proxy_.reset();
+    device_.reset();
+    device_path_.clear();
+  }
+
+  // 処理概要: フレームを 20B 断片 (write-without-response, 6ms間隔) で送る
+  auto write_frame(std::span<const std::uint8_t> frame) -> std::expected<void, std::string> {
+    if (!write_proxy_) {
+      return std::unexpected{std::string{"not connected"}};
+    }
+    const std::map<std::string, sdbus::Variant> options{
+        {"type", sdbus::Variant{std::string{"command"}}}};
+    try {
+      for (std::size_t off = 0; off < frame.size(); off += detail::kFragmentSize) {
+        const auto len = std::min(detail::kFragmentSize, frame.size() - off);
+        const std::vector<std::uint8_t> piece{frame.begin() + static_cast<std::ptrdiff_t>(off),
+                                              frame.begin() + static_cast<std::ptrdiff_t>(off + len)};
+        write_proxy_->callMethod("WriteValue")
+            .onInterface("org.bluez.GattCharacteristic1")
+            .withArguments(piece, options);
+        std::this_thread::sleep_for(6ms);
+      }
+    } catch (const sdbus::Error& e) {
+      return std::unexpected{std::string{"write failed: "} + e.getMessage()};
+    }
+    ++write_generation_;
+    return {};
+  }
+
+  auto read_characteristic(std::string_view uuid16)
+      -> std::expected<std::vector<std::uint8_t>, std::string> {
+    const auto uuid = std::string{"0000"} + std::string{uuid16} + "-0000-1000-8000-00805f9b34fb";
+    const auto it = char_by_uuid_.find(to_lower(uuid));
+    if (it == char_by_uuid_.end()) {
+      return std::unexpected{std::string{"characteristic not found: "} + std::string{uuid16}};
+    }
+    try {
+      auto proxy = proxy_for(it->second);
+      std::vector<std::uint8_t> value;
+      proxy->callMethod("ReadValue")
+          .onInterface("org.bluez.GattCharacteristic1")
+          .withArguments(std::map<std::string, sdbus::Variant>{})
+          .storeResultsTo(value);
+      return value;
+    } catch (const sdbus::Error& e) {
+      return std::unexpected{std::string{"read failed: "} + e.getMessage()};
+    }
+  }
+
+  auto read_string(std::string_view uuid16) -> std::string {
+    if (auto bytes = read_characteristic(uuid16); bytes) {
+      return strip_nul(std::string{reinterpret_cast<const char*>(bytes->data()), bytes->size()});
+    }
+    return {};
+  }
+
+  // 処理概要: Notify キャラクタリスティックの Value 変化をポーリングで拾い、キューへ入れる。
+  // baseline_only のときは現在値を基準値として覚えるだけにする。
+  void poll_notify_value(bool baseline_only) {
+    auto objects = managed_objects();
+    if (!objects) {
+      return;
+    }
+    const auto oit = objects->find(sdbus::ObjectPath{notify_path_});
+    if (oit == objects->end()) {
+      return;
+    }
+    const auto iit = oit->second.find("org.bluez.GattCharacteristic1");
+    if (iit == oit->second.end()) {
+      return;
+    }
+    const auto vit = iit->second.find("Value");
+    if (vit == iit->second.end()) {
+      return;
+    }
+    std::vector<std::uint8_t> bytes;
+    try {
+      bytes = vit->second.get<std::vector<std::uint8_t>>();
+    } catch (...) {
+      return;
+    }
+    if (baseline_only || !has_last_notify_value_) {
+      last_notify_value_ = bytes;
+      has_last_notify_value_ = true;
+      delivered_generation_ = write_generation_;
+      return;
+    }
+    // 同一バイトの応答を繰り返し受け取るケース (dial-info 再取得等) があるため、
+    // 値の変化に加えて「書き込み世代が進んだ」場合も再配信する。
+    if (bytes == last_notify_value_ && write_generation_ == delivered_generation_) {
+      return;
+    }
+    last_notify_value_ = bytes;
+    delivered_generation_ = write_generation_;
+    auto packets = assembler_.push(bytes);
+    {
+      const std::lock_guard lock{mutex_};
+      for (auto& pkt : packets) {
+        queue_.push_back(std::move(pkt));
+      }
+    }
+    cv_.notify_all();
+  }
+
+  // 処理概要: 条件に一致する Packet を待つ。poll_status 時は 5 秒毎にステータス照会を送る。
+  template <typename Pred>
+  auto wait_packet(Pred pred, std::chrono::seconds timeout, bool poll_status)
+      -> std::expected<Packet, std::string> {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    auto next_poll = std::chrono::steady_clock::now() + 5s;
+    while (true) {
+      {
+        const std::lock_guard lock{mutex_};
+        if (!queue_.empty()) {
+          Packet pkt = std::move(queue_.front());
+          queue_.pop_front();
+          if (pred(pkt)) {
+            return pkt;
+          }
+          continue;
+        }
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        return std::unexpected{std::string{"timeout waiting for packet"}};
+      }
+      poll_notify_value(false);
+      if (poll_status && now >= next_poll) {
+        (void)write_frame(detail::fitpro_frame(detail::kDialInfoModule, 1));
+        next_poll = std::chrono::steady_clock::now() + 5s;
+      }
+      std::this_thread::sleep_for(30ms);
+    }
+  }
+
+  // dial ステータス (0x20/1, u32BE) で期待コードを待つ
+  auto wait_status(std::uint32_t expected, std::chrono::seconds timeout)
+      -> std::expected<void, std::string> {
+    auto pkt = wait_packet(
+        [expected](const Packet& p) {
+          if (p.module != detail::kDialInfoModule || p.cmd != 1) {
+            return false;
+          }
+          const auto code = detail::status_code(p.payload);
+          return code && (*code == expected || (*code >= 1 && *code <= 9) || *code >= 100000000);
+        },
+        timeout, true);
+    if (!pkt) {
+      return std::unexpected{std::string{"timeout waiting for dial status "} +
+                             std::to_string(expected)};
+    }
+    const auto code = *detail::status_code(pkt->payload);
+    if (code == expected) {
+      return {};
+    }
+    if (code >= 100000000) {
+      const auto text = std::to_string(code);
+      const auto free_bytes = text.size() > 2 && text[1] == '0' ? text.substr(2) : std::string{"?"};
+      return std::unexpected{std::string{"device refused dial (storage) status="} +
+                             text + " free~" + free_bytes + "B"};
+    }
+    return std::unexpected{std::string{"device error status="} + std::to_string(code) + " (" +
+                           status_error_text(code) + ")"};
+  }
+
+  auto handshake_probes() -> std::expected<void, std::string> {
+    for (const auto cmd : {std::uint8_t{10}, std::uint8_t{12}, std::uint8_t{28}}) {
+      if (auto wr = write_frame(detail::fitpro_frame(detail::kLegacyModule, cmd)); !wr) {
+        return std::unexpected{wr.error()};
+      }
+      std::this_thread::sleep_for(120ms);
+    }
+    return {};
+  }
+
+  // 処理概要: WatchTheme3 で符号化済み JPEG を転送する (start→data×n→finish)
+  auto push_encoded(std::span<const std::uint8_t> jpeg, const DialInfo& info)
+      -> std::expected<void, std::string> {
+    const auto meta = detail::describe_jpeg(jpeg);
+    if (!meta.ok) {
+      return std::unexpected{std::string{"JPEG does not satisfy device rules (JFIF/baseline/4:4:4)"}};
+    }
+    if (meta.width != info.width || meta.height != info.height) {
+      return std::unexpected{std::string{"JPEG size does not match dial size"}};
+    }
+    auto padded = detail::jpeg_pad_to_multiple(jpeg, detail::kChunkSize);
+    if (!padded) {
+      return std::unexpected{padded.error()};
+    }
+    std::vector<std::uint8_t> blob;
+    blob.reserve(4 + padded->size());
+    const auto part_len = static_cast<std::uint32_t>(padded->size());
+    blob.push_back(static_cast<std::uint8_t>(part_len >> 24));
+    blob.push_back(static_cast<std::uint8_t>(part_len >> 16));
+    blob.push_back(static_cast<std::uint8_t>(part_len >> 8));
+    blob.push_back(static_cast<std::uint8_t>(part_len));
+    blob.insert(blob.end(), padded->begin(), padded->end());
+
+    if (auto hs = handshake_probes(); !hs) {
+      return std::unexpected{hs.error()};
+    }
+    std::this_thread::sleep_for(200ms);
+
+    const auto start_payload = detail::build_dial_start_payload(
+        static_cast<std::uint32_t>(blob.size()), 2);
+    if (auto wr = write_frame(detail::fitpro_frame(detail::kDialModule, 2, start_payload)); !wr) {
+      return std::unexpected{wr.error()};
+    }
+    // start の ACK は write_dial_and_wait 相当: 書いたフレームのステータスを待つ
+    if (auto st = wait_status(1000, 15s); !st) {
+      return std::unexpected{st.error()};
+    }
+
+    const auto total_chunks = (blob.size() + detail::kChunkSize - 1) / detail::kChunkSize;
+    for (std::size_t idx = 0; idx < total_chunks; ++idx) {
+      const auto seq = static_cast<std::uint16_t>(idx + 1);
+      const auto begin = idx * detail::kChunkSize;
+      const auto len = std::min(detail::kChunkSize, blob.size() - begin);
+      const std::span<const std::uint8_t> part{blob.data() + begin, len};
+      const auto payload = detail::build_data_payload(seq, part);
+      const auto frame = detail::fitpro_frame(detail::kDialModule, 1, payload);
+      const bool is_last = idx + 1 == total_chunks;
+      if (is_last) {
+        // パディング済みなので通常は ACK が返る。短時間で打ち切って FINISH へ進む。
+        if (auto wr = write_frame(frame); !wr) {
+          return std::unexpected{wr.error()};
+        }
+        (void)wait_status(1000 + seq, 3s);
+        break;
+      }
+      bool acked = false;
+      for (int attempt = 0; attempt < 2 && !acked; ++attempt) {
+        if (attempt > 0) {
+          std::this_thread::sleep_for(500ms);
+        }
+        if (auto wr = write_frame(frame); !wr) {
+          return std::unexpected{wr.error()};
+        }
+        if (auto st = wait_status(1000 + seq, 15s); st) {
+          acked = true;
+        } else if (attempt == 1) {
+          return std::unexpected{st.error()};
+        }
+      }
+    }
+
+    const auto sum = detail::byte_sum(blob);
+    const std::array<std::uint8_t, 4> finish_payload{
+        static_cast<std::uint8_t>(sum >> 24), static_cast<std::uint8_t>(sum >> 16),
+        static_cast<std::uint8_t>(sum >> 8), static_cast<std::uint8_t>(sum)};
+    if (auto wr = write_frame(detail::fitpro_frame(detail::kDialModule, 3, finish_payload)); !wr) {
+      return std::unexpected{wr.error()};
+    }
+    return wait_status(2, 30s);
+  }
+};
+
+Badge::Badge() : impl_{std::make_unique<Impl>()} {}
+Badge::~Badge() = default;
+Badge::Badge(Badge&&) noexcept = default;
+auto Badge::operator=(Badge&&) noexcept -> Badge& = default;
+
+auto Badge::scan(std::chrono::seconds timeout)
+    -> std::expected<std::vector<ScanResult>, std::string> {
+  Badge badge;
+  auto devs = badge.impl_->scan_impl(timeout, "");
+  if (!devs) {
+    return std::unexpected{devs.error()};
+  }
+  std::vector<ScanResult> out;
+  for (auto& dev : *devs) {
+    if (!is_badge(dev)) {
+      continue;
+    }
+    out.push_back(ScanResult{dev.address, dev.name, dev.rssi, dev.manufacturer_data});
+  }
+  return out;
+}
+
+auto Badge::connect(std::string_view address) -> std::expected<void, std::string> {
+  if (!impl_) {
+    return std::unexpected{std::string{"moved-from Badge"}};
+  }
+  return impl_->connect_impl(address);
+}
+
+void Badge::disconnect() {
+  if (impl_) {
+    impl_->disconnect_device();
+  }
+}
+
+auto Badge::device_info() -> std::expected<DeviceInfo, std::string> {
+  DeviceInfo info;
+  info.manufacturer = impl_->read_string("2a29");
+  info.model = impl_->read_string("2a24");
+  info.firmware = impl_->read_string("2a26");
+  info.hardware = impl_->read_string("2a27");
+  info.software = impl_->read_string("2a28");
+  if (auto bytes = impl_->read_characteristic("2a19"); bytes && !bytes->empty()) {
+    info.battery_percent = (*bytes)[0];
+  }
+  return info;
+}
+
+auto Badge::find_device() -> std::expected<void, std::string> {
+  const std::array<std::uint8_t, 1> payload{0x01};
+  return impl_->write_frame(detail::fitpro_frame(0x12, 11, payload));
+}
+
+auto Badge::sync_time(std::chrono::system_clock::time_point now)
+    -> std::expected<void, std::string> {
+  const auto t = std::chrono::system_clock::to_time_t(now);
+  std::tm tm{};
+  localtime_r(&t, &tm);
+  const auto packed = detail::pack_sync_time(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                                             tm.tm_hour, tm.tm_min, tm.tm_sec);
+  const std::array<std::uint8_t, 4> payload{
+      static_cast<std::uint8_t>(packed >> 24), static_cast<std::uint8_t>(packed >> 16),
+      static_cast<std::uint8_t>(packed >> 8), static_cast<std::uint8_t>(packed)};
+  return impl_->write_frame(detail::fitpro_frame(0x12, 1, payload));
+}
+
+auto Badge::dial_info() -> std::expected<DialInfo, std::string> {
+  if (auto wr = impl_->write_frame(detail::fitpro_frame(detail::kDialInfoModule, 2)); !wr) {
+    return std::unexpected{wr.error()};
+  }
+  auto pkt = impl_->wait_packet(
+      [](const Packet& p) { return p.module == detail::kDialInfoModule && p.cmd == 2; }, 6s, false);
+  if (!pkt) {
+    return std::unexpected{pkt.error()};
+  }
+  if (auto info = detail::parse_dial_info(pkt->payload); info) {
+    return *info;
+  }
+  return std::unexpected{std::string{"malformed dial info"}};
+}
+
+auto Badge::remain_space() -> std::expected<std::uint64_t, std::string> {
+  if (auto wr = impl_->write_frame(detail::fitpro_frame(detail::kDialInfoModule, 4)); !wr) {
+    return std::unexpected{wr.error()};
+  }
+  auto pkt = impl_->wait_packet(
+      [](const Packet& p) { return p.module == detail::kDialInfoModule && p.cmd == 4; }, 6s, false);
+  if (!pkt) {
+    return std::unexpected{pkt.error()};
+  }
+  std::uint64_t value = 0;
+  for (const auto b : pkt->payload) {
+    value = (value << 8) | b;
+  }
+  return value;
+}
+
+auto Badge::push_jpeg(std::span<const std::uint8_t> jpeg) -> std::expected<void, std::string> {
+  auto info = dial_info();
+  if (!info) {
+    return std::unexpected{info.error()};
+  }
+  return impl_->push_encoded(jpeg, *info);
+}
+
+auto Badge::push_image(const RgbImage& image, int jpeg_quality)
+    -> std::expected<void, std::string> {
+  auto info = dial_info();
+  if (!info) {
+    return std::unexpected{info.error()};
+  }
+  if (image.width != info->width || image.height != info->height) {
+    return std::unexpected{std::string{"image size must match dial size ("} +
+                           std::to_string(info->width) + "x" + std::to_string(info->height) + ")"};
+  }
+  auto jpeg = encode_jpeg444(image.rgb888, image.width, image.height, jpeg_quality);
+  if (!jpeg) {
+    return std::unexpected{jpeg.error()};
+  }
+  return impl_->push_encoded(*jpeg, *info);
+}
+
+}  // namespace superband

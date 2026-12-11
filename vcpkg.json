@@ -1,0 +1,9 @@
+{
+  "name": "superbandpp",
+  "version": "0.1.0",
+  "description": "SuperBand BG02 electronic badge control library (BlueZ + jpegli)",
+  "dependencies": [
+    "jpegli",
+    "sdbus-cpp"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "default-registry": {
+    "kind": "builtin",
+    "baseline": "177e8175121536d414f405ed8b3099b325a42638"
+  },
+  "registries": [
+    {
+      "kind": "git",
+      "repository": "https://github.com/toge/my-vcpkg-ports",
+      "baseline": "d4c643d6f9ee61ce5f2df5fee549973c89db8adc",
+      "packages": ["jpegli"]
+    }
+  ]
+}
