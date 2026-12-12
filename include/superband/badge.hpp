@@ -47,6 +47,14 @@ struct RgbImage {
 
 // SuperBand 電子バッジ (BG02 / LJ733) の BlueZ 経由制御。
 // 転送方式は FitPro WatchTheme3 (0x1F/0x20)、画像は JPEG 4:4:4 (algorithm=4)。
+//
+// ムーブ後のオブジェクト契約:
+// - ムーブ元の Badge は使用不能 (moved-from) 状態となる。
+// - moved-from 状態に対して安全に行える操作は、破棄、disconnect() (何もしない)、
+//   別インスタンスへのムーブ (ムーブ先も moved-from 状態)、および有効な Badge の
+//   ムーブ代入 (有効状態へ復帰) である。
+// - その他の非 static 公開メソッドを moved-from 状態で呼び出した場合、未定義動作や
+//   クラッシュを起こさず std::unexpected("moved-from Badge") を返す。
 class Badge {
  public:
   Badge();

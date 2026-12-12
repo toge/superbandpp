@@ -30,6 +30,11 @@ using ManagedObjects = std::map<sdbus::ObjectPath, Interfaces>;
 
 auto constexpr kBluezDest = std::string_view{"org.bluez"};
 auto constexpr kAdapterPath = std::string_view{"/org/bluez/hci0"};
+auto constexpr kMovedFromError = std::string_view{"moved-from Badge"};
+
+auto moved_from_error() -> std::unexpected<std::string> {
+  return std::unexpected{std::string{kMovedFromError}};
+}
 
 template <typename T>
 auto prop_or(const Properties& props, const std::string& key, T fallback) -> T {
@@ -626,18 +631,22 @@ auto Badge::scan(std::chrono::seconds timeout)
 
 auto Badge::connect(std::string_view address) -> std::expected<void, std::string> {
   if (!impl_) {
-    return std::unexpected{std::string{"moved-from Badge"}};
+    return moved_from_error();
   }
   return impl_->connect_impl(address);
 }
 
 void Badge::disconnect() {
-  if (impl_) {
-    impl_->disconnect_device();
+  if (!impl_) {
+    return;
   }
+  impl_->disconnect_device();
 }
 
 auto Badge::device_info() -> std::expected<DeviceInfo, std::string> {
+  if (!impl_) {
+    return moved_from_error();
+  }
   DeviceInfo info;
   info.manufacturer = impl_->read_string("2a29");
   info.model = impl_->read_string("2a24");
@@ -651,12 +660,18 @@ auto Badge::device_info() -> std::expected<DeviceInfo, std::string> {
 }
 
 auto Badge::find_device() -> std::expected<void, std::string> {
+  if (!impl_) {
+    return moved_from_error();
+  }
   const std::array<std::uint8_t, 1> payload{0x01};
   return impl_->write_frame(detail::fitpro_frame(0x12, 11, payload));
 }
 
 auto Badge::sync_time(std::chrono::system_clock::time_point now)
     -> std::expected<void, std::string> {
+  if (!impl_) {
+    return moved_from_error();
+  }
   const auto t = std::chrono::system_clock::to_time_t(now);
   std::tm tm{};
   localtime_r(&t, &tm);
@@ -669,6 +684,9 @@ auto Badge::sync_time(std::chrono::system_clock::time_point now)
 }
 
 auto Badge::dial_info() -> std::expected<DialInfo, std::string> {
+  if (!impl_) {
+    return moved_from_error();
+  }
   if (auto wr = impl_->write_frame(detail::fitpro_frame(detail::kDialInfoModule, 2)); !wr) {
     return std::unexpected{wr.error()};
   }
@@ -684,6 +702,9 @@ auto Badge::dial_info() -> std::expected<DialInfo, std::string> {
 }
 
 auto Badge::remain_space() -> std::expected<std::uint64_t, std::string> {
+  if (!impl_) {
+    return moved_from_error();
+  }
   if (auto wr = impl_->write_frame(detail::fitpro_frame(detail::kDialInfoModule, 4)); !wr) {
     return std::unexpected{wr.error()};
   }
@@ -700,6 +721,9 @@ auto Badge::remain_space() -> std::expected<std::uint64_t, std::string> {
 }
 
 auto Badge::push_jpeg(std::span<const std::uint8_t> jpeg) -> std::expected<void, std::string> {
+  if (!impl_) {
+    return moved_from_error();
+  }
   auto info = dial_info();
   if (!info) {
     return std::unexpected{info.error()};
@@ -709,6 +733,9 @@ auto Badge::push_jpeg(std::span<const std::uint8_t> jpeg) -> std::expected<void,
 
 auto Badge::push_image(const RgbImage& image, int jpeg_quality)
     -> std::expected<void, std::string> {
+  if (!impl_) {
+    return moved_from_error();
+  }
   auto info = dial_info();
   if (!info) {
     return std::unexpected{info.error()};
