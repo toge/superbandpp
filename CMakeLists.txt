@@ -74,4 +74,21 @@ if(BUILD_TESTING)
   target_link_libraries(badge_test PRIVATE superbandpp)
   target_compile_options(badge_test PRIVATE -Wall -Wextra)
   add_test(NAME badge_test COMMAND badge_test)
+
+  add_test(
+    NAME package_consumer_test
+    COMMAND "${CMAKE_COMMAND}"
+      "-DSUPERBANDPP_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+      "-DSUPERBANDPP_CONSUMER_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/package_consumer"
+      "-DSUPERBANDPP_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/package_consumer_test"
+      "-DSUPERBANDPP_CONFIG=$<CONFIG>"
+      "-DSUPERBANDPP_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+      "-DSUPERBANDPP_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+      "-DSUPERBANDPP_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
+      "-DSUPERBANDPP_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
+      "-DSUPERBANDPP_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+      "-DSUPERBANDPP_VCPKG_INSTALLED_DIR=${VCPKG_INSTALLED_DIR}"
+      "-DSUPERBANDPP_VCPKG_TARGET_TRIPLET=${VCPKG_TARGET_TRIPLET}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_package_consumer_test.cmake"
+  )
 endif()
