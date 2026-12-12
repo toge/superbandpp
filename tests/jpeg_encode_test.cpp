@@ -8,7 +8,12 @@
 #include <vector>
 
 #if defined(__GLIBC__)
+#if defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+#define SUPERBAND_HAS_MALLINFO2 1
 #include <malloc.h>
+#endif
+#endif
 #endif
 
 #include "jpeg_internal.hpp"
@@ -174,7 +179,7 @@ void test_longjmp_input_too_big_no_leak() {
   check(events.destroy_order > 0 && events.free_order > events.destroy_order,
         "oversized image destroys compress before freeing out_buffer");
 
-#if defined(__GLIBC__)
+#if defined(SUPERBAND_HAS_MALLINFO2)
   auto const before_bytes = mallinfo2().uordblks;
   auto constexpr iterations = 64;
   for (auto i = 0; i < iterations; ++i) {
