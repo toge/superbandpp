@@ -5,6 +5,10 @@
 #include "superband/badge.hpp"
 #include "superband/jpeg.hpp"
 
+#if !defined(__cpp_lib_expected) || __cpp_lib_expected < 202202L
+#error "C++23 std::expected support was not propagated from superband::superbandpp"
+#endif
+
 auto main() -> int {
   auto const image = superband::RgbImage{
     .width = 8,

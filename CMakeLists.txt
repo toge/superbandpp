@@ -25,6 +25,7 @@ target_link_libraries(superbandpp
   PUBLIC SDBusCpp::sdbus-c++
   PRIVATE JPEG::JPEG
 )
+target_compile_features(superbandpp PUBLIC cxx_std_23)
 target_compile_options(superbandpp PRIVATE -Wall -Wextra)
 
 install(TARGETS superbandpp EXPORT superbandppTargets)
