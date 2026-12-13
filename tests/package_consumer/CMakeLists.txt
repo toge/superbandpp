@@ -7,6 +7,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(superbandpp REQUIRED)
 
+if(NOT TARGET SDBusCpp::sdbus-c++)
+  message(FATAL_ERROR "SDBusCpp::sdbus-c++ target was not created by find_package(superbandpp)")
+endif()
+
 if(NOT TARGET JPEG::JPEG)
   message(FATAL_ERROR "JPEG::JPEG target was not created by find_package(superbandpp)")
 endif()
