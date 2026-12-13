@@ -1,0 +1,8 @@
+{
+  "name": "superbandpp-package-consumer",
+  "version": "0.1.0",
+  "dependencies": [
+    "jpegli",
+    "sdbus-cpp"
+  ]
+}
