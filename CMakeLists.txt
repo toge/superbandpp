@@ -25,6 +25,7 @@ target_link_libraries(superbandpp
   PUBLIC SDBusCpp::sdbus-c++
   PRIVATE JPEG::JPEG
 )
+target_compile_features(superbandpp PUBLIC cxx_std_23)
 target_compile_options(superbandpp PRIVATE -Wall -Wextra)
 
 install(TARGETS superbandpp EXPORT superbandppTargets)
@@ -74,4 +75,24 @@ if(BUILD_TESTING)
   target_link_libraries(badge_test PRIVATE superbandpp)
   target_compile_options(badge_test PRIVATE -Wall -Wextra)
   add_test(NAME badge_test COMMAND badge_test)
+
+  add_test(
+    NAME package_consumer_test
+    COMMAND "${CMAKE_COMMAND}"
+      "-DSUPERBANDPP_BUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+      "-DSUPERBANDPP_CONSUMER_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/package_consumer"
+      "-DSUPERBANDPP_WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/package_consumer_test"
+      "-DSUPERBANDPP_GENERATOR=${CMAKE_GENERATOR}"
+      "-DSUPERBANDPP_GENERATOR_PLATFORM=${CMAKE_GENERATOR_PLATFORM}"
+      "-DSUPERBANDPP_GENERATOR_TOOLSET=${CMAKE_GENERATOR_TOOLSET}"
+      "-DSUPERBANDPP_CONFIG=$<CONFIG>"
+      "-DSUPERBANDPP_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+      "-DSUPERBANDPP_CXX_COMPILER=${CMAKE_CXX_COMPILER}"
+      "-DSUPERBANDPP_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
+      "-DSUPERBANDPP_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
+      "-DSUPERBANDPP_EXECUTABLE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}"
+      "-DSUPERBANDPP_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}"
+      "-DSUPERBANDPP_VCPKG_TARGET_TRIPLET=${VCPKG_TARGET_TRIPLET}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_package_consumer_test.cmake"
+  )
 endif()
